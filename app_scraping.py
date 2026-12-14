@@ -1,5 +1,6 @@
 from datetime import datetime
 from io import BytesIO, StringIO
+import json
 import re
 import time
 from urllib.parse import urljoin, urlparse
@@ -12,7 +13,13 @@ import pandas as pd
 import requests
 import streamlit as st
 
-# Header sopan untuk menghindari pemblokiran 403 dari server (seperti Wikimedia)
+try:
+  from playwright.sync_api import sync_playwright
+
+  PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+  PLAYWRIGHT_AVAILABLE = False
+
 DEFAULT_HEADERS = {
     "User-Agent": (
         "PTIKPolbanScraper/1.0 (https://polban.ac.id;"
@@ -24,9 +31,174 @@ DEFAULT_HEADERS = {
     "Accept-Language": "id,en-US;q=0.9,en;q=0.8",
 }
 
+RESTRICTED_DOMAINS = (
+    "linkedin.com",
+    "instagram.com",
+    "tiktok.com",
+    "threads.net",
+    "x.com",
+    "twitter.com",
+    "facebook.com",
+)
+
+KNOWN_CITIES = [
+    "Jakarta",
+    "Bandung",
+    "Tangerang",
+    "Yogyakarta",
+    "Bogor",
+    "Bali",
+    "Surabaya",
+    "Bekasi",
+    "Semarang",
+    "Solo",
+    "Medan",
+    "Makassar",
+    "Depok",
+    "Malang",
+    "Remote",
+]
+
+
+def is_restricted_social_url(url: str) -> bool:
+  host = urlparse(url.strip()).netloc.lower()
+  return any(domain in host for domain in RESTRICTED_DOMAINS)
+
+
+def fetch_html_content(
+    url: str,
+    use_browser: bool = False,
+    wait_sec: float = 2.0,
+    custom_ua: str = "",
+) -> str:
+  headers = DEFAULT_HEADERS.copy()
+  if custom_ua.strip():
+    headers["User-Agent"] = custom_ua.strip()
+
+  if use_browser:
+    if not PLAYWRIGHT_AVAILABLE:
+      raise RuntimeError(
+          "Playwright belum terinstal. Jalankan: `pip install playwright` lalu"
+          " `python -m playwright install chromium`."
+      )
+    with sync_playwright() as p:
+      browser = p.chromium.launch(headless=True)
+      try:
+        context = browser.new_context(user_agent=headers["User-Agent"])
+        page = context.new_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        if wait_sec > 0:
+          page.wait_for_timeout(int(wait_sec * 1000))
+        return page.content()
+      finally:
+        browser.close()
+
+  res = requests.get(url, headers=headers, timeout=15)
+  res.raise_for_status()
+  return res.text
+
+
+def extract_by_selector(
+    html_text: str, expr: str, syntax: str = "XPath", attr_name: str = ""
+) -> list[str]:
+  expr = expr.strip()
+  if not expr:
+    return []
+
+  if syntax == "XPath":
+    tree = html.fromstring(html_text)
+    vals = tree.xpath(expr)
+    return [str(v).strip() for v in vals if str(v).strip()]
+
+  soup = BeautifulSoup(html_text, "html.parser")
+  nodes = soup.select(expr)
+  results = []
+  for node in nodes:
+    if attr_name.strip():
+      val = node.get(attr_name.strip(), "")
+      if isinstance(val, list):
+        val = " ".join(str(x) for x in val)
+      s = str(val).strip()
+    else:
+      s = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
+    if s:
+      results.append(s)
+  return results
+
+
+def detect_work_mode(text: str) -> str:
+  t = text.lower()
+  if "hybrid" in t:
+    return "Hybrid"
+  if "wfh" in t or "work from home" in t or "remote" in t:
+    return "WFH"
+  if "wfo" in t or "work from office" in t or "onsite" in t or "on-site" in t:
+    return "WFO"
+  return "Tidak Disebutkan"
+
+
+def detect_city(text: str) -> str:
+  for city in KNOWN_CITIES:
+    if re.search(rf"\b{re.escape(city)}\b", text, flags=re.IGNORECASE):
+      return city
+  return "Tidak Disebutkan"
+
+
+def detect_salary(text: str) -> str:
+  patterns = [
+      (
+          r"(?:rp\.?\s*\d[\d\.,]*(?:\s*(?:jt|juta|rb|ribu|k|m))?(?:\s*[-–]\s*rp?\.?\s*\d[\d\.,]*(?:\s*(?:jt|juta|rb|ribu|k|m))?)?)"
+      ),
+      r"(?:\$\s*\d[\d\.,]*k?(?:\s*[-–]\s*\$?\s*\d[\d\.,]*k?)?)",
+  ]
+  for pat in patterns:
+    m = re.search(pat, text, flags=re.IGNORECASE)
+    if m:
+      return re.sub(r"\s+", " ", m.group(0)).strip()
+  return "Tidak Transparan"
+
+
+def parse_raw_job_posts(raw_text: str, platform_label: str) -> pd.DataFrame:
+  blocks = [
+      b.strip()
+      for b in re.split(r"\n\s*\n+|\n-{3,}\n", raw_text.strip())
+      if b.strip()
+  ]
+  rows = []
+  now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+  for idx, block in enumerate(blocks, start=1):
+    lines = [
+        re.sub(r"\s+", " ", ln).strip()
+        for ln in block.splitlines()
+        if ln.strip()
+    ]
+    first_line = lines[0] if lines else f"Lowongan {idx}"
+
+    posisi = first_line
+    perusahaan = "Tidak Disebutkan"
+    if " - " in first_line:
+      parts = first_line.split(" - ", 1)
+      posisi, perusahaan = parts[0].strip(), parts[1].strip()
+    elif " @ " in first_line:
+      parts = first_line.split(" @ ", 1)
+      posisi, perusahaan = parts[0].strip(), parts[1].strip()
+
+    rows.append({
+        "Posisi": posisi[:120],
+        "Perusahaan": perusahaan[:100],
+        "Wilayah": detect_city(block),
+        "Sistem_Kerja": detect_work_mode(block),
+        "Info_Gaji": detect_salary(block),
+        "Sumber_Platform": platform_label,
+        "Ringkasan_Post": " | ".join(lines[:3])[:240],
+        "Tanggal_Ambil": now_str,
+    })
+
+  return pd.DataFrame(rows)
+
 
 def flatten_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-  """Meratakan MultiIndex columns/index dan merapikan nama kolom agar rapi untuk Excel & Looker Studio."""
   out = df.reset_index(drop=True).copy()
 
   if isinstance(out.columns, pd.MultiIndex):
@@ -46,7 +218,6 @@ def flatten_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         for i, c in enumerate(out.columns)
     ]
 
-  # Hindari nama kolom duplikat setelah diratakan
   seen = {}
   unique_cols = []
   for c in out.columns:
@@ -58,7 +229,6 @@ def flatten_dataframe(df: pd.DataFrame) -> pd.DataFrame:
       unique_cols.append(f"{c}_{seen[c] + 1}")
   out.columns = unique_cols
 
-  # Bersihkan spasi berlebih pada nilai teks
   for col in out.columns:
     if out[col].dtype == object:
       out[col] = (
@@ -72,10 +242,25 @@ def flatten_dataframe(df: pd.DataFrame) -> pd.DataFrame:
   return out
 
 
+def prepare_excel_safe_df(df: pd.DataFrame) -> pd.DataFrame:
+  """Mengubah string angka murni menjadi angka agar tidak muncul sebagai notasi ilmiah aneh di Excel."""
+  safe = df.reset_index(drop=True).copy()
+  for col in safe.columns:
+    if safe[col].dtype == object:
+      cleaned_vals = safe[col].astype(str).str.replace(",", "", regex=False).str.strip()
+      non_empty = cleaned_vals[cleaned_vals != ""]
+      if len(non_empty) > 0 and non_empty.str.fullmatch(r"-?\d+(\.\d+)?").all():
+        num_series = pd.to_numeric(cleaned_vals, errors="coerce")
+        if (num_series.dropna() % 1 == 0).all():
+          safe[col] = num_series.astype("Int64")
+        else:
+          safe[col] = num_series.astype(float)
+  return safe
+
+
 def build_excel_bytes(
     df_data: pd.DataFrame, df_kamus: pd.DataFrame, meta: dict
 ) -> bytes:
-  """Membuat file Excel (.xlsx) lengkap dengan tabel rapi, border, dan multi-sheet."""
   output = BytesIO()
 
   df_etika = pd.DataFrame([{
@@ -87,8 +272,10 @@ def build_excel_bytes(
       "Jeda_Permintaan": "Diterapkan (aman untuk server)",
   }])
 
+  df_data_excel = prepare_excel_safe_df(df_data)
+
   with pd.ExcelWriter(output, engine="openpyxl") as writer:
-    df_data.to_excel(writer, sheet_name="Data_Bersih", index=False)
+    df_data_excel.to_excel(writer, sheet_name="Data_Bersih", index=False)
     df_kamus.to_excel(writer, sheet_name="Kamus_Data", index=False)
     df_etika.to_excel(writer, sheet_name="P1_Etika", index=False)
 
@@ -125,8 +312,9 @@ def build_excel_bytes(
             cell.alignment = Alignment(vertical="top", wrap_text=True)
             if row_idx % 2 == 0:
               cell.fill = zebra_fill
+            if isinstance(cell.value, int) and not isinstance(cell.value, bool):
+              cell.number_format = "#,##0"
 
-      # Sesuaikan lebar kolom otomatis
       for col_idx in range(1, ws.max_column + 1):
         col_letter = get_column_letter(col_idx)
         max_len = 0
@@ -138,7 +326,19 @@ def build_excel_bytes(
   return output.getvalue()
 
 
-# Konfigurasi Halaman
+def init_custom_columns(num_cols: int = 4):
+  if "custom_cols" not in st.session_state:
+    st.session_state["custom_cols"] = [
+        {"name": f"Kolom_{i + 1}", "expr": "", "attr": ""}
+        for i in range(10)
+    ]
+  while len(st.session_state["custom_cols"]) < max(num_cols, 10):
+    idx = len(st.session_state["custom_cols"]) + 1
+    st.session_state["custom_cols"].append(
+        {"name": f"Kolom_{idx}", "expr": "", "attr": ""}
+    )
+
+
 st.set_page_config(page_title="Web Scraper PTIK - Pertemuan 13", layout="wide")
 
 st.title("🕷️ Aplikasi Web Scraping & Data Cleaning")
@@ -147,7 +347,6 @@ st.caption(
     " Informatika, Polban)"
 )
 
-# Sidebar: Alur Kerja sesuai Slide 6
 with st.sidebar:
   st.header("📋 Alur Web Scraping")
   st.markdown("""
@@ -159,28 +358,28 @@ with st.sidebar:
     6. **Bersihkan dan simpan**
     7. **Dokumentasikan sumber** ⚠️
     """)
+  st.caption(
+      "Mode Browser Playwright:"
+      f" {'✅ Aktif' if PLAYWRIGHT_AVAILABLE else '⚠️ Belum terinstal (pakai HTTP/CSS/XPath)'}"
+  )
   st.info(
       "Target Tugas Mandiri: Minimal **100 baris** dan **4 kolom** bermakna,"
       " bersih, serta terdokumentasi."
   )
 
-# Tab sesuai struktur praktik di Slide 15
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "1️⃣ P1: Cek Etika & robots.txt",
     "2️⃣ P3: Scraping Tabel (IMPORTHTML)",
-    "3️⃣ P4: Scraping Elemen/XPath (IMPORTXML)",
+    "3️⃣ P4: Scraping Elemen / CSS / XPath",
     "4️⃣ P5-P6: Bersihkan, Kamus Data & Export",
+    "5️⃣ Lowongan Pekerjaan (Multi-Sumber)",
 ])
 
-# Inisialisasi session state untuk menyimpan hasil scraping
 if "scraped_df" not in st.session_state:
   st.session_state["scraped_df"] = None
 if "source_meta" not in st.session_state:
   st.session_state["source_meta"] = {}
 
-# ==============================================================================
-# TAB 1: CEK ETIKA & ROBOTS.TXT (Slide 9, 10, 11, 16)
-# ==============================================================================
 with tab1:
   st.subheader("Cek Etika & Izin Situs (`robots.txt`)")
   st.write(
@@ -230,7 +429,7 @@ with tab1:
         st.error(f"Terjadi kesalahan koneksi: {e}")
 
   st.markdown("---")
-  st.markdown("**Checklist Etika (Slide 11):**")
+  st.markdown("**Checklist Etika:**")
   c1, c2, c3 = st.columns(3)
   c1.checkbox("Data bersifat publik (tanpa login/paywall)", value=True)
   c2.checkbox("Tidak mengambil data pribadi (nama, kontak, akun)", value=True)
@@ -238,27 +437,30 @@ with tab1:
       "Memberi jeda antar permintaan (tidak membebani server)", value=True
   )
 
-# ==============================================================================
-# TAB 2: SCRAPING TABEL HTML (Pengganti IMPORTHTML - Slide 18)
-# ==============================================================================
 with tab2:
   st.subheader("Ambil Tabel dari Halaman Web (Seperti `=IMPORTHTML`)")
   url_tabel = st.text_input(
       "URL Halaman yang Memuat Tabel (Contoh: Wikipedia):",
       value="https://id.wikipedia.org/wiki/Daftar_provinsi_di_Indonesia",
   )
+  use_browser_t2 = st.checkbox(
+      "Render lewat Browser Playwright (jika tabel dimuat JavaScript)",
+      value=False,
+      key="t2_browser",
+  )
 
   if st.button("Cari Semua Tabel di URL"):
     try:
-      res = requests.get(url_tabel.strip(), headers=DEFAULT_HEADERS, timeout=15)
-      res.raise_for_status()
-      tables = pd.read_html(StringIO(res.text))
+      html_src = fetch_html_content(
+          url_tabel.strip(), use_browser=use_browser_t2
+      )
+      tables = pd.read_html(StringIO(html_src))
       st.session_state["found_tables"] = tables
       st.success(f"Ditemukan **{len(tables)}** tabel pada halaman tersebut!")
     except Exception as e:
       st.error(
           "Gagal mengambil tabel. Pastikan halaman memiliki tag `<table>` HTML"
-          f" statis. Error: {e}"
+          f" atau aktifkan Playwright jika memakai JS. Error: {e}"
       )
 
   if "found_tables" in st.session_state and st.session_state["found_tables"]:
@@ -285,130 +487,255 @@ with tab2:
       }
       st.success("Data berhasil dikirim ke Tab 4 (Bersihkan & Export)!")
 
-# ==============================================================================
-# TAB 3: SCRAPING ELEMEN / XPATH (Pengganti IMPORTXML - Slide 19-22)
-# ==============================================================================
 with tab3:
-  st.subheader("Ambil Elemen Spesifik dengan XPath (Seperti `=IMPORTXML`)")
+  st.subheader("Ambil Elemen Spesifik (XPath, CSS Selector, atau JSON Endpoint)")
 
   preset = st.selectbox(
-      "Pilih Preset Latihan (Slide 19 - 22) atau Custom:",
+      "Pilih Preset atau Mode Custom:",
       [
+          "Custom Selector (XPath / CSS)",
           "Preset 1: Books to Scrape (books.toscrape.com)",
           "Preset 2: Quotes to Scrape (quotes.toscrape.com)",
-          "Custom XPath Sendiri",
+          "JSON / Feed Endpoint Publik",
       ],
   )
 
-  if preset == "Preset 1: Books to Scrape (books.toscrape.com)":
-    base_url = "https://books.toscrape.com/catalogue/page-{}.html"
-    max_pages = st.slider(
-        "Jumlah Halaman (1 halaman = 20 buku; pilih 5 halaman untuk 100"
-        " baris):",
-        1,
-        10,
-        5,
-    )
-    xpaths = {
-        "Judul": "//article[@class='product_pod']/h3/a/@title",
-        "Harga_Mentah": "//p[@class='price_color']/text()",
-        "Rating_Mentah": "//article[@class='product_pod']/p/@class",
-        "Tautan_Relatif": "//article[@class='product_pod']/h3/a/@href",
-    }
-  elif preset == "Preset 2: Quotes to Scrape (quotes.toscrape.com)":
-    base_url = "https://quotes.toscrape.com/page/{}/"
-    max_pages = st.slider(
-        "Jumlah Halaman (1 halaman = 10 kutipan; pilih 10 halaman untuk 100"
-        " baris):",
-        1,
-        10,
-        10,
-    )
-    xpaths = {
-        "Kutipan": "//span[@class='text']/text()",
-        "Penulis": "//small[@class='author']/text()",
-        "Tags": "//div[@class='tags']/meta/@content",
-    }
-  else:
-    base_url = st.text_input(
-        "URL Target (gunakan `{}` jika ada nomor halaman):",
-        value="https://quotes.toscrape.com/page/{}/",
-    )
-    max_pages = st.number_input(
-        "Jumlah Halaman:", min_value=1, max_value=20, value=1
-    )
-    st.write("Masukkan Nama Kolom dan XPath (sesuai hasil Inspect Element):")
-    col1_name = st.text_input("Nama Kolom 1", "Kolom_1")
-    col1_xpath = st.text_input("XPath Kolom 1", "//span[@class='text']/text()")
-    col2_name = st.text_input("Nama Kolom 2", "Kolom_2")
-    col2_xpath = st.text_input("XPath Kolom 2", "//small[@class='author']/text()")
-    xpaths = {col1_name: col1_xpath, col2_name: col2_xpath}
-
-  delay = st.number_input(
-      "Jeda antar permintaan (detik) - Etika Jaga Beban Server:",
-      min_value=0.5,
-      max_value=5.0,
-      value=1.0,
+  use_browser_t3 = st.checkbox(
+      "Gunakan Browser Playwright (render JS)", value=False, key="t3_browser"
+  )
+  wait_js = st.slider(
+      "Jeda tunggu render JS (detik, khusus Playwright):", 0.0, 8.0, 2.0, 0.5
+  )
+  custom_ua = st.text_input(
+      "Custom User-Agent (opsional, kosongkan untuk default):", value=""
   )
 
-  if st.button("Mulai Crawling Data 🚀"):
-    all_rows = []
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-
-    for page in range(1, max_pages + 1):
-      target_url = base_url.format(page) if "{}" in base_url else base_url
-      status_text.text(f"Mengambil halaman {page}/{max_pages}: {target_url}")
-
+  if preset == "JSON / Feed Endpoint Publik":
+    json_url = st.text_input(
+        "Masukkan URL JSON Publik:",
+        value="https://jsonplaceholder.typicode.com/posts",
+    )
+    record_path = st.text_input(
+        "Key / Path array di dalam JSON (kosongkan jika root sudah berupa list):",
+        value="",
+    )
+    if st.button("Ambil Data JSON 🚀"):
       try:
-        res = requests.get(target_url, headers=DEFAULT_HEADERS, timeout=15)
-        res.raise_for_status()
-        tree = html.fromstring(res.content)
+        headers = DEFAULT_HEADERS.copy()
+        if custom_ua.strip():
+          headers["User-Agent"] = custom_ua.strip()
+        resp = requests.get(json_url.strip(), headers=headers, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+        if record_path.strip():
+          for k in record_path.strip().split("."):
+            payload = payload[k]
+        df_json = flatten_dataframe(pd.DataFrame(payload))
+        df_json["Sumber_URL"] = json_url.strip()
+        st.session_state["scraped_df"] = df_json
+        st.session_state["source_meta"] = {
+            "url": json_url.strip(),
+            "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "metode": "JSON Endpoint",
+        }
+        st.success(
+            f"Berhasil mengambil {len(df_json)} baris dan {len(df_json.columns)}"
+            " kolom JSON!"
+        )
+        st.dataframe(df_json.head(20), use_container_width=True)
+      except Exception as e:
+        st.error(f"Gagal mengambil/mem-parsing JSON: {e}")
+  else:
+    syntax_mode = st.radio(
+        "Sintaks Selektor:", ["XPath", "CSS"], horizontal=True
+    )
 
-        extracted = {}
-        lengths = []
-        for col_name, xp in xpaths.items():
-          vals = tree.xpath(xp)
-          extracted[col_name] = [str(v).strip() for v in vals]
-          lengths.append(len(extracted[col_name]))
+    if preset == "Preset 1: Books to Scrape (books.toscrape.com)":
+      base_url = "https://books.toscrape.com/catalogue/page-{}.html"
+      max_pages = st.slider(
+          "Jumlah Halaman (1 halaman = 20 buku; pilih 5 halaman untuk 100"
+          " baris):",
+          1,
+          10,
+          5,
+      )
+      if syntax_mode == "XPath":
+        col_defs = [
+            ("Judul", "//article[@class='product_pod']/h3/a/@title", ""),
+            ("Harga_Mentah", "//p[@class='price_color']/text()", ""),
+            ("Rating_Mentah", "//article[@class='product_pod']/p/@class", ""),
+            ("Tautan_Relatif", "//article[@class='product_pod']/h3/a/@href", ""),
+        ]
+      else:
+        col_defs = [
+            ("Judul", "article.product_pod h3 a", "title"),
+            ("Harga_Mentah", "article.product_pod p.price_color", ""),
+            ("Rating_Mentah", "article.product_pod p.star-rating", "class"),
+            ("Tautan_Relatif", "article.product_pod h3 a", "href"),
+        ]
+    elif preset == "Preset 2: Quotes to Scrape (quotes.toscrape.com)":
+      base_url = "https://quotes.toscrape.com/page/{}/"
+      max_pages = st.slider(
+          "Jumlah Halaman (1 halaman = 10 kutipan; pilih 10 halaman untuk 100"
+          " baris):",
+          1,
+          10,
+          10,
+      )
+      if syntax_mode == "XPath":
+        col_defs = [
+            ("Kutipan", "//span[@class='text']/text()", ""),
+            ("Penulis", "//small[@class='author']/text()", ""),
+            ("Tags", "//div[@class='tags']/meta/@content", ""),
+        ]
+      else:
+        col_defs = [
+            ("Kutipan", "div.quote span.text", ""),
+            ("Penulis", "div.quote small.author", ""),
+            ("Tags", "div.quote div.tags meta.keywords", "content"),
+        ]
+    else:
+      base_url = st.text_input(
+          "URL Target (gunakan `{}` jika ada nomor halaman):",
+          value="",
+          placeholder="https://contoh-situs.com/halaman/{}/",
+      )
+      c_top1, c_top2, c_top3 = st.columns([2, 2, 2])
+      max_pages = c_top1.number_input(
+          "Jumlah Halaman:", min_value=1, max_value=30, value=1
+      )
+      num_custom_cols = c_top2.number_input(
+          "Jumlah Kolom Custom:", min_value=1, max_value=10, value=4
+      )
+      init_custom_columns(int(num_custom_cols))
 
-        if len(set(lengths)) > 1:
-          st.warning(
-              f"⚠️ Halaman {page}: Jumlah elemen antar kolom tidak sama"
-              f" ({dict(zip(xpaths.keys(), lengths))}). XPath mungkin kurang"
-              " tepat."
+      if c_top3.button("Kosongkan Semua Kolom"):
+        st.session_state["custom_cols"] = [
+            {"name": f"Kolom_{i + 1}", "expr": "", "attr": ""}
+            for i in range(10)
+        ]
+        st.rerun()
+
+      st.caption(
+          "Nama kolom, selektor, dan atribut CSS bisa Anda ubah bebas sesuai"
+          " kebutuhan."
+      )
+      active_col_defs = []
+      for i in range(int(num_custom_cols)):
+        cfg = st.session_state["custom_cols"][i]
+        ca, cb, cc = st.columns([2, 3, 2])
+        col_n = ca.text_input(
+            f"Nama Kolom {i + 1}", value=cfg["name"], key=f"cname_{i}"
+        )
+        col_e = cb.text_input(
+            f"Selektor Kolom {i + 1}",
+            value=cfg["expr"],
+            placeholder=(
+                "//div[@class='item']/h2/text()"
+                if syntax_mode == "XPath"
+                else "div.item h2"
+            ),
+            key=f"cexpr_{i}",
+        )
+        col_a = cc.text_input(
+            f"Atribut CSS {i + 1} (opsional)",
+            value=cfg["attr"],
+            placeholder="href / title / src",
+            key=f"cattr_{i}",
+        )
+        st.session_state["custom_cols"][i] = {
+            "name": col_n,
+            "expr": col_e,
+            "attr": col_a,
+        }
+        if col_n.strip() and col_e.strip():
+          active_col_defs.append((col_n.strip(), col_e.strip(), col_a.strip()))
+
+      col_defs = active_col_defs
+
+    delay = st.number_input(
+        "Jeda antar permintaan (detik) - Etika Jaga Beban Server:",
+        min_value=0.0,
+        max_value=10.0,
+        value=1.0,
+    )
+
+    if st.button("Mulai Crawling Data 🚀"):
+      if not base_url.strip():
+        st.error("URL Target belum diisi.")
+      elif not col_defs:
+        st.error("Isi minimal satu Nama Kolom dan Selektor terlebih dahulu.")
+      else:
+        all_rows = []
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+
+        for page in range(1, max_pages + 1):
+          target_url = (
+              base_url.strip().format(page)
+              if "{}" in base_url
+              else base_url.strip()
+          )
+          status_text.text(
+              f"Mengambil halaman {page}/{max_pages}: {target_url}"
           )
 
-        min_len = min(lengths) if lengths else 0
-        for i in range(min_len):
-          row = {col: extracted[col][i] for col in xpaths.keys()}
-          row["Sumber_URL"] = target_url
-          all_rows.append(row)
+          try:
+            html_content = fetch_html_content(
+                target_url,
+                use_browser=use_browser_t3,
+                wait_sec=wait_js,
+                custom_ua=custom_ua,
+            )
 
-      except Exception as e:
-        st.error(f"Error pada halaman {page}: {e}")
+            extracted = {}
+            lengths = []
+            for col_name, expr, attr_name in col_defs:
+              vals = extract_by_selector(
+                  html_content, expr, syntax=syntax_mode, attr_name=attr_name
+              )
+              extracted[col_name] = vals
+              lengths.append(len(vals))
 
-      progress_bar.progress(page / max_pages)
-      if page < max_pages:
-        time.sleep(delay)
+            if len(set(lengths)) > 1:
+              st.warning(
+                  f"⚠️ Halaman {page}: Jumlah elemen antar kolom tidak sama"
+                  f" ({dict(zip([c[0] for c in col_defs], lengths))}). Selektor"
+                  " mungkin perlu dicek."
+              )
 
-    if all_rows:
-      df_result = flatten_dataframe(pd.DataFrame(all_rows))
-      st.session_state["scraped_df"] = df_result
-      st.session_state["source_meta"] = {
-          "url": base_url,
-          "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-          "metode": f"XPath Scraping ({max_pages} halaman)",
-      }
-      st.success(
-          f"🎉 Berhasil mengumpulkan **{len(df_result)} baris** dan"
-          f" **{len(df_result.columns)} kolom**!"
-      )
-      st.dataframe(df_result.head(20), use_container_width=True)
+            min_len = min(lengths) if lengths else 0
+            for i in range(min_len):
+              row = {c[0]: extracted[c[0]][i] for c in col_defs}
+              row["Sumber_URL"] = target_url
+              all_rows.append(row)
 
-# ==============================================================================
-# TAB 4: PEMBERSIHAN DATA, KAMUS DATA & EXPORT (Slide 21 - 26)
-# ==============================================================================
+          except Exception as e:
+            st.error(f"Error pada halaman {page}: {e}")
+
+          progress_bar.progress(page / max_pages)
+          if page < max_pages and delay > 0:
+            time.sleep(delay)
+
+        if all_rows:
+          df_result = flatten_dataframe(pd.DataFrame(all_rows))
+          st.session_state["scraped_df"] = df_result
+          st.session_state["source_meta"] = {
+              "url": base_url.strip(),
+              "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+              "metode": f"{syntax_mode} Scraping ({max_pages} halaman)",
+          }
+          st.success(
+              f"🎉 Berhasil mengumpulkan **{len(df_result)} baris** dan"
+              f" **{len(df_result.columns)} kolom**!"
+          )
+          st.dataframe(df_result.head(20), use_container_width=True)
+        else:
+          st.warning(
+              "Tidak ada data yang berhasil diekstrak. Periksa selektor atau"
+              " coba aktifkan Playwright bila konten memakai JavaScript."
+          )
+
 with tab4:
   st.subheader("Pembersihan Data, Dokumentasi & Export ke Excel / Looker Studio")
 
@@ -418,7 +745,7 @@ with tab4:
   if df is None:
     st.info(
         "Belum ada data yang di-scrape. Silakan ambil data terlebih dahulu di"
-        " Tab 2 atau Tab 3."
+        " Tab 2, Tab 3, atau Tab 5."
     )
   else:
     df = flatten_dataframe(df)
@@ -427,10 +754,9 @@ with tab4:
         f" `{meta.get('tanggal', '-')}`"
     )
 
-    # Fitur Pembersihan Otomatis khusus Preset Books to Scrape (Slide 21)
     if "Harga_Mentah" in df.columns and "Rating_Mentah" in df.columns:
       if st.checkbox(
-          "Terapkan Pembersihan Otomatis Books to Scrape (Slide 21)", value=True
+          "Terapkan Pembersihan Otomatis Books to Scrape", value=True
       ):
         df_clean = df.copy()
         df_clean["Harga_GBP"] = (
@@ -456,8 +782,9 @@ with tab4:
         )
         df = df_clean
 
-    # Pembersihan teks/baris umum untuk tabel web seperti Wikipedia (Slide 22 & 26)
-    with st.expander("🧹 Opsi Rapikan Tabel & Hapus Baris Pengganggu", expanded=True):
+    with st.expander(
+        "🧹 Opsi Rapikan Tabel & Hapus Baris Pengganggu", expanded=True
+    ):
       cols_to_keep = st.multiselect(
           "Pilih kolom yang ingin dipertahankan:",
           options=list(df.columns),
@@ -467,7 +794,8 @@ with tab4:
         df = df[cols_to_keep]
 
       filter_keyword = st.text_input(
-          "Buang baris yang mengandung kata kunci tertentu (pisahkan dengan koma, misal: Artikel terkait, Total):",
+          "Buang baris yang mengandung kata kunci tertentu (pisahkan dengan"
+          " koma, misal: Artikel terkait, Total):",
           value="Artikel terkait",
       )
       if st.button("Terapkan Pembersihan Teks & Kata Kunci"):
@@ -488,7 +816,6 @@ with tab4:
         st.session_state["scraped_df"] = df
         st.success(f"Baris berubah dari {before_len} menjadi {len(df)} baris.")
 
-    # Checklist Kualitas Data (Slide 22)
     col_a, col_b = st.columns(2)
     if col_a.button("Hapus Baris Duplikat"):
       before = len(df)
@@ -503,17 +830,16 @@ with tab4:
       st.session_state["scraped_df"] = df
       st.toast(f"Dihapus {before - len(df)} baris kosong.")
 
-    # Tambahkan kolom metadata tanggal ambil (Slide 9 & 23)
     df_export = df.copy()
-    df_export["Tanggal_Ambil"] = meta.get(
-        "tanggal", datetime.now().strftime("%Y-%m-%d")
-    )
+    if "Tanggal_Ambil" not in df_export.columns:
+      df_export["Tanggal_Ambil"] = meta.get(
+          "tanggal", datetime.now().strftime("%Y-%m-%d")
+      )
 
     st.markdown("### Pratinjau Data Bersih (Siap Dibekukan)")
     st.dataframe(df_export, use_container_width=True)
 
-    # Validasi Syarat Tugas Mandiri (Slide 25)
-    st.markdown("### Validasi Syarat Tugas Mandiri (Slide 25)")
+    st.markdown("### Validasi Syarat Tugas Mandiri")
     v1 = len(df_export) >= 100
     v2 = len(df_export.columns) >= 4
     st.write(
@@ -525,8 +851,7 @@ with tab4:
         f" ({len(df_export.columns)} kolom)**"
     )
 
-    # Kamus Data Otomatis (Slide 23)
-    st.markdown("### Kamus Data & Dokumentasi Sumber (Slide 23)")
+    st.markdown("### Kamus Data & Dokumentasi Sumber")
     kamus_df = pd.DataFrame({
         "Nama Kolom": df_export.columns,
         "Tipe Data": [str(dtype) for dtype in df_export.dtypes],
@@ -540,7 +865,6 @@ with tab4:
     })
     st.dataframe(kamus_df, use_container_width=True)
 
-    # Tombol Download Excel (.xlsx) & CSV
     dl1, dl2 = st.columns(2)
     excel_data = build_excel_bytes(df_export, kamus_df, meta)
     dl1.download_button(
@@ -561,3 +885,204 @@ with tab4:
         mime="text/csv",
         use_container_width=True,
     )
+
+with tab5:
+  st.subheader("Pengumpulan & Standarisasi Data Lowongan Pekerjaan")
+  st.info(
+      "Catatan Etika & Teknis: Situs seperti Threads, LinkedIn, Instagram,"
+      " TikTok, dan X umumnya membatasi akses scraping langsung (memerlukan"
+      " login, merender lewat JavaScript, atau memuat data akun/pribadi)."
+      " Gunakan URL halaman/RSS publik yang terbuka, atau tempelkan teks/file"
+      " data lowongan yang sudah Anda kumpulkan secara sah untuk dinormalisasi"
+      " ke kolom standar."
+  )
+
+  mode_lowongan = st.radio(
+      "Pilih Sumber Data Lowongan:",
+      [
+          "A. Crawl Halaman Web / Feed Publik (URL & XPath/CSS)",
+          (
+              "B. Parse Teks Postingan Lowongan (Pisahkan tiap post dengan baris"
+              " kosong)"
+          ),
+          "C. Import File Dataset Lowongan (.CSV / .XLSX / .JSON)",
+      ],
+  )
+
+  if mode_lowongan == "A. Crawl Halaman Web / Feed Publik (URL & XPath/CSS)":
+    job_url = st.text_input(
+        "Masukkan URL Halaman / Direktori Lowongan Publik:",
+        value="https://example.com/jobs",
+    )
+    if is_restricted_social_url(job_url):
+      st.warning(
+          "⚠️ Domain ini termasuk jejaring sosial/platform tertutup"
+          " (Threads/LinkedIn/IG/TikTok/X/FB). Permintaan otomatis sering"
+          " gagal, kosong karena JS, atau terblokir. Gunakan opsi B/C bila"
+          " sudah punya data atau pilih portal/feed publik yang terbuka."
+      )
+
+    platform_tag = st.selectbox(
+        "Label Sumber Platform:",
+        [
+            "Portal Web Publik",
+            "Threads",
+            "LinkedIn",
+            "Instagram",
+            "TikTok",
+            "X",
+            "Lainnya",
+        ],
+    )
+    job_syntax = st.radio(
+        "Jenis Selektor Lowongan:", ["XPath", "CSS"], horizontal=True, key="jsyn"
+    )
+    xp_judul = st.text_input(
+        "Selektor Judul / Posisi:",
+        "//h2/text()" if job_syntax == "XPath" else "h2",
+    )
+    xp_link = st.text_input(
+        "Selektor Tautan / Detail (opsional):",
+        "//a/@href" if job_syntax == "XPath" else "a",
+    )
+    use_browser_j = st.checkbox(
+        "Render lewat Playwright (jika halaman lowongan memakai JS)",
+        value=False,
+        key="jbrow",
+    )
+
+    if st.button("Ambil Data Lowongan dari URL"):
+      try:
+        html_src = fetch_html_content(
+            job_url.strip(), use_browser=use_browser_j, wait_sec=2.0
+        )
+        titles = extract_by_selector(html_src, xp_judul, syntax=job_syntax)
+        links = extract_by_selector(
+            html_src,
+            xp_link,
+            syntax=job_syntax,
+            attr_name=("href" if job_syntax == "CSS" else ""),
+        )
+
+        if not titles:
+          st.warning(
+              "Tidak ada elemen posisi yang cocok dengan selektor tersebut"
+              " (atau konten dimuat lewat JavaScript / butuh Playwright)."
+          )
+        else:
+          rows = []
+          now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+          for i, title in enumerate(titles):
+            raw_link = links[i] if i < len(links) else ""
+            full_link = urljoin(job_url.strip(), raw_link) if raw_link else ""
+            rows.append({
+                "Posisi": title,
+                "Perusahaan": "Cek Detail",
+                "Wilayah": detect_city(title),
+                "Sistem_Kerja": detect_work_mode(title),
+                "Info_Gaji": detect_salary(title),
+                "Sumber_Platform": platform_tag,
+                "Tautan": full_link,
+                "Tanggal_Ambil": now_str,
+            })
+          df_jobs = flatten_dataframe(pd.DataFrame(rows))
+          st.session_state["scraped_df"] = df_jobs
+          st.session_state["source_meta"] = {
+              "url": job_url.strip(),
+              "tanggal": now_str,
+              "metode": f"Job Crawl ({platform_tag})",
+          }
+          st.success(
+              f"Berhasil mengambil {len(df_jobs)} baris lowongan dan"
+              " mengirimnya ke Tab 4!"
+          )
+          st.dataframe(df_jobs, use_container_width=True)
+      except Exception as e:
+        st.error(f"Gagal mengakses URL lowongan: {e}")
+
+  elif (
+      mode_lowongan
+      == "B. Parse Teks Postingan Lowongan (Pisahkan tiap post dengan baris"
+      " kosong)"
+  ):
+    platform_post = st.selectbox(
+        "Asal Platform Postingan:",
+        ["Threads", "LinkedIn", "Instagram", "TikTok", "X", "Lainnya"],
+    )
+    sample_text = (
+        "Junior Data Analyst - PT Maju Jaya\n"
+        "Bandung | Hybrid | Gaji Rp 6 - 8 jt\n"
+        "Kualifikasi SQL, Excel, dan visualisasi data.\n\n"
+        "Frontend Developer @ Studio Kreatif\n"
+        "Remote / WFH | Gaji Rp 7 juta\n"
+        "Menguasai HTML, CSS, JavaScript."
+    )
+    raw_posts = st.text_area(
+        "Tempelkan teks lowongan (pisahkan tiap postingan dengan 1 baris"
+        " kosong):",
+        value=sample_text,
+        height=200,
+    )
+
+    if st.button("Ubah Teks Menjadi Tabel Terstruktur"):
+      df_jobs = parse_raw_job_posts(raw_posts, platform_post)
+      if df_jobs.empty:
+        st.warning("Teks lowongan masih kosong.")
+      else:
+        st.session_state["scraped_df"] = df_jobs
+        st.session_state["source_meta"] = {
+            "url": f"Manual Input ({platform_post})",
+            "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "metode": f"Text Parser ({platform_post})",
+        }
+        st.success(
+            f"Berhasil mem-parsing {len(df_jobs)} postingan lowongan ke Tab 4!"
+        )
+        st.dataframe(df_jobs, use_container_width=True)
+
+  else:
+    uploaded_file = st.file_uploader(
+        "Upload file lowongan kerja (.csv, .xlsx, atau .json):",
+        type=["csv", "xlsx", "json"],
+    )
+    platform_file = st.selectbox(
+        "Label Sumber Platform File:",
+        [
+            "LinkedIn",
+            "Threads",
+            "Instagram",
+            "TikTok",
+            "X",
+            "Portal Kerja / Dataset",
+        ],
+    )
+    if uploaded_file is not None and st.button("Muat & Standarisasi File"):
+      try:
+        name_lower = uploaded_file.name.lower()
+        if name_lower.endswith(".csv"):
+          df_up = pd.read_csv(uploaded_file)
+        elif name_lower.endswith(".xlsx"):
+          df_up = pd.read_excel(uploaded_file)
+        else:
+          data_json = json.load(uploaded_file)
+          df_up = pd.DataFrame(data_json)
+
+        df_up = flatten_dataframe(df_up)
+        if "Sumber_Platform" not in df_up.columns:
+          df_up["Sumber_Platform"] = platform_file
+        if "Tanggal_Ambil" not in df_up.columns:
+          df_up["Tanggal_Ambil"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        st.session_state["scraped_df"] = df_up
+        st.session_state["source_meta"] = {
+            "url": uploaded_file.name,
+            "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "metode": f"File Import ({platform_file})",
+        }
+        st.success(
+            f"Berhasil memuat {len(df_up)} baris dari {uploaded_file.name} ke"
+            " Tab 4!"
+        )
+        st.dataframe(df_up.head(20), use_container_width=True)
+      except Exception as e:
+        st.error(f"Gagal membaca file: {e}")
