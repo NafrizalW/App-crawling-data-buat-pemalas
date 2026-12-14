@@ -1,5 +1,6 @@
 ﻿# App crawling data buat pemalas
 Biar gacor PTIK
+
 📖 Panduan Penggunaan (Step-by-Step)
 Aplikasi ini dibagi menjadi 5 Tab yang mengikuti alur kerja pengumpulan data dari web:
 
